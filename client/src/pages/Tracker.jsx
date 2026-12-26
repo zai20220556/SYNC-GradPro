@@ -23,9 +23,11 @@ export default function Tracker() {
   const [summary, setSummary] = useState(null);
   const [sel, setSel] = useState(null);
   const [reports, setReports] = useState([]);
+  const [results, setResults] = useState(null);
   const [expected, setExpected] = useState(0);
   const [f, setF] = useState({ reach: '', engagement: '', reportedSales: '', notes: '' });
   const [error, setError] = useState('');
+  const isSeeker = user.role === 'SEEKER';
   const num = (n) => formatNumber(n, i18n.language);
 
   const loadAll = () => {
@@ -35,7 +37,7 @@ export default function Tracker() {
   useEffect(() => { loadAll(); }, []);
   useEffect(() => {
     if (!sel) return;
-    api(`/bookings/${sel}/reports`).then((d) => { setReports(d.reports); setExpected(d.expectedReach || 0); }).catch((e) => setError(e.message));
+    api(`/bookings/${sel}/reports`).then((d) => { setReports(d.reports); setResults(d.results); setExpected(d.expectedReach || 0); }).catch((e) => setError(e.message));
   }, [sel]);
 
   async function advance(b) {
@@ -47,16 +49,26 @@ export default function Tracker() {
     try {
       await api(`/bookings/${sel}/reports`, {
         method: 'POST',
-        body: { reach: Number(f.reach) || 0, engagement: Number(f.engagement) || 0, reportedSales: Number(f.reportedSales) || 0, notes: f.notes || undefined },
+        body: isSeeker
+          ? { reach: Number(f.reach) || 0, engagement: Number(f.engagement) || 0, notes: f.notes || undefined }
+          : { reportedSales: Number(f.reportedSales) || 0, notes: f.notes || undefined },
       });
       setF({ reach: '', engagement: '', reportedSales: '', notes: '' });
       const d = await api(`/bookings/${sel}/reports`);
       setReports(d.reports);
+      setResults(d.results);
       loadAll();
     } catch (err) { setError(err.message); }
   }
 
-  const latest = reports[0];
+  // Shows only the numbers that side reports, plus any others saved in older reports.
+  const reportText = (r) => {
+    const parts = [];
+    if (r.role === 'SEEKER' || r.reach > 0) parts.push(`${t('dash.reachLabel')} ${num(r.reach)}`);
+    if (r.role === 'SEEKER' || r.engagement > 0) parts.push(`${t('dash.engLabel')} ${r.engagement}`);
+    if (r.role === 'SPONSOR' || r.reportedSales > 0) parts.push(`${t('dash.salesLabel')} ${num(r.reportedSales)}`);
+    return parts.join(' · ');
+  };
   const set = (k) => (e) => setF({ ...f, [k]: e.target.value });
   const selected = bookings.find((b) => b.id === sel);
 
@@ -108,11 +120,11 @@ export default function Tracker() {
           <p className="muted">{t('dash.note')}</p>
           <div className="results-grid">
             <div>
-              {latest ? (
+              {reports.length > 0 && results ? (
                 <>
-                  <Bar label={t('dash.reachLabel')} value={latest.reach} max={Math.max(expected, latest.reach)} text={`${num(latest.reach)} / ${num(expected)}`} />
-                  <Bar label={t('dash.engLabel')} value={latest.engagement} max={10} text={latest.engagement + '%'} />
-                  <Bar label={t('dash.salesLabel')} value={latest.reportedSales} max={Math.max(60, latest.reportedSales)} text={num(latest.reportedSales)} />
+                  <Bar label={t('dash.reachLabel')} value={results.reach ?? 0} max={Math.max(expected, results.reach ?? 0)} text={results.reach === null ? t('dash.waiting') : `${num(results.reach)} / ${num(expected)}`} />
+                  <Bar label={t('dash.engLabel')} value={results.engagement ?? 0} max={10} text={results.engagement === null ? t('dash.waiting') : results.engagement + '%'} />
+                  <Bar label={t('dash.salesLabel')} value={results.reportedSales ?? 0} max={Math.max(60, results.reportedSales ?? 0)} text={results.reportedSales === null ? t('dash.waiting') : num(results.reportedSales)} />
                 </>
               ) : <p className="muted">{t('dash.none')}</p>}
               {reports.length > 0 && (
@@ -121,7 +133,7 @@ export default function Tracker() {
                   <ul className="history">
                     {reports.map((r) => (
                       <li key={r.id}>
-                        {formatDate(r.createdAt, i18n.language)} · {r.mine ? t('dash.you') : t('dash.other')}: {num(r.reach)} / {r.engagement}% / {num(r.reportedSales)}{r.notes ? ` · ${r.notes}` : ''}
+                        {formatDate(r.createdAt, i18n.language)} · {r.mine ? t('dash.you') : t('dash.other')}: {reportText(r)}{r.notes ? ` · ${r.notes}` : ''}
                       </li>
                     ))}
                   </ul>
@@ -129,11 +141,15 @@ export default function Tracker() {
               )}
             </div>
             <form onSubmit={saveReport}>
-              <div className="fld"><label htmlFor="r1">{t('dash.reachLabel')}</label><input id="r1" type="number" min="0" value={f.reach} onChange={set('reach')} required /></div>
-              <div className="fgrid">
-                <div className="fld"><label htmlFor="r2">{t('dash.engLabel')}</label><input id="r2" type="number" min="0" max="100" step="0.1" value={f.engagement} onChange={set('engagement')} required /></div>
+              <p className="muted">{t(isSeeker ? 'dash.seekerHint' : 'dash.sponsorHint')}</p>
+              {isSeeker ? (
+                <div className="fgrid">
+                  <div className="fld"><label htmlFor="r1">{t('dash.reachLabel')}</label><input id="r1" type="number" min="0" value={f.reach} onChange={set('reach')} required /></div>
+                  <div className="fld"><label htmlFor="r2">{t('dash.engLabel')}</label><input id="r2" type="number" min="0" max="100" step="0.1" value={f.engagement} onChange={set('engagement')} required /></div>
+                </div>
+              ) : (
                 <div className="fld"><label htmlFor="r3">{t('dash.salesLabel')}</label><input id="r3" type="number" min="0" value={f.reportedSales} onChange={set('reportedSales')} required /></div>
-              </div>
+              )}
               <div className="fld"><label htmlFor="r4">{t('dash.notes')}</label><input id="r4" value={f.notes} onChange={set('notes')} maxLength={500} /></div>
               <button className="btn" type="submit">{t('dash.submit')}</button>
             </form>

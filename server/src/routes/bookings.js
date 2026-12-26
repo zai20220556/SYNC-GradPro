@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { z } from 'zod';
 import { prisma } from '../db.js';
 import { requireAuth } from '../middleware/auth.js';
+import { combineReports } from '../services/results.js';
 
 const router = Router();
 
@@ -74,7 +75,7 @@ router.get('/', requireAuth, async (req, res) => {
 });
 
 
-// Dashboard numbers for the logged-in user, using the latest report of each deal.
+// Dashboard numbers for the logged-in user, using the latest seeker and sponsor report of each deal.
 router.get('/summary', requireAuth, async (req, res) => {
   let where;
   if (req.user.role === 'SEEKER') {
@@ -86,37 +87,43 @@ router.get('/summary', requireAuth, async (req, res) => {
   } else {
     return res.status(403).json({ error: 'You do not have access to this.' });
   }
-  const bookings = await prisma.booking.findMany({ where, include: { reports: { orderBy: { createdAt: 'desc' }, take: 1 } } });
-  const latest = bookings.map((b) => b.reports[0]).filter(Boolean);
-  const avg = latest.length ? latest.reduce((sum, r) => sum + r.engagement, 0) / latest.length : 0;
+  const bookings = await prisma.booking.findMany({ where, include: { reports: { orderBy: { createdAt: 'desc' }, include: { reportedBy: { select: { role: true } } } } } });
+  const results = bookings.map((b) => combineReports(b.reports));
+  const withEngagement = results.filter((r) => r.engagement !== null);
+  const avg = withEngagement.length ? withEngagement.reduce((sum, r) => sum + r.engagement, 0) / withEngagement.length : 0;
   res.json({
     summary: {
       deals: bookings.length,
       totalValue: bookings.reduce((sum, b) => sum + b.agreedValue, 0),
-      totalReach: latest.reduce((sum, r) => sum + r.reach, 0),
+      totalReach: results.reduce((sum, r) => sum + (r.reach ?? 0), 0),
       avgEngagement: Math.round(avg * 10) / 10,
-      totalSales: latest.reduce((sum, r) => sum + r.reportedSales, 0),
+      totalSales: results.reduce((sum, r) => sum + (r.reportedSales ?? 0), 0),
     },
   });
 });
 
-const reportSchema = z.object({
-  reach: z.number().int().min(0),
-  engagement: z.number().min(0).max(100),
-  reportedSales: z.number().int().min(0),
-  notes: z.string().max(500).optional(),
-});
+// Each side reports only what it can see. Fields from the other side are ignored.
+const notes = z.string().max(500).optional();
+const seekerReportSchema = z.object({ reach: z.number().int().min(0), engagement: z.number().min(0).max(100), notes });
+const sponsorReportSchema = z.object({ reportedSales: z.number().int().min(0), notes });
 
 router.get('/:id/reports', requireAuth, async (req, res) => {
   const booking = await prisma.booking.findUnique({ where: { id: Number(req.params.id) }, include });
   if (!booking || !(await isParticipant(req.user, booking.request))) return res.status(404).json({ error: 'Deal not found.' });
-  const reports = await prisma.performanceReport.findMany({ where: { bookingId: booking.id }, orderBy: { createdAt: 'desc' } });
-  res.json({ reports: reports.map((r) => ({ ...r, mine: r.reportedById === req.user.id })), expectedReach: booking.request.listing.expectedReach ?? null });
+  const reports = await prisma.performanceReport.findMany({ where: { bookingId: booking.id }, orderBy: { createdAt: 'desc' }, include: { reportedBy: { select: { role: true } } } });
+  res.json({
+    reports: reports.map(({ reportedBy, ...r }) => ({ ...r, role: reportedBy.role, mine: r.reportedById === req.user.id })),
+    results: combineReports(reports),
+    expectedReach: booking.request.listing.expectedReach ?? null,
+  });
 });
 
 router.post('/:id/reports', requireAuth, async (req, res) => {
-  const parsed = reportSchema.safeParse(req.body);
-  if (!parsed.success) return res.status(400).json({ error: 'Check the numbers: reach and sales are whole numbers, engagement is 0 to 100.' });
+  const isSeeker = req.user.role === 'SEEKER';
+  const parsed = (isSeeker ? seekerReportSchema : sponsorReportSchema).safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: isSeeker ? 'Check the numbers: reach is a whole number, engagement is 0 to 100.' : 'Check the number: sales is a whole number.' });
+  }
   const booking = await prisma.booking.findUnique({ where: { id: Number(req.params.id) }, include });
   if (!booking || !(await isParticipant(req.user, booking.request))) return res.status(404).json({ error: 'Deal not found.' });
   const report = await prisma.performanceReport.create({ data: { ...parsed.data, bookingId: booking.id, reportedById: req.user.id } });
